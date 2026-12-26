@@ -80,6 +80,13 @@ jobs:
             type=sha
             latest
 
+      # Changes once a week and is part of the cache key of the apt layer. Without it the
+      # cached layer keeps outdated packages until the monthly no-cache build, and Trivy
+      # fails every PR as soon as a fix for a CRITICAL vulnerability is released.
+      - name: Get the current week
+        id: week
+        run: echo "week=$(date -u +%G-W%V)" >> "${GITHUB_OUTPUT}"
+
       # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action
       - name: Build and push Docker image
@@ -102,6 +109,8 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
             ${{ github.event_name == 'pull_request' && format('{0}/{1}:scan', env.REGISTRY, env.IMAGE_NAME) || '' }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APT_REFRESH=${{ steps.week.outputs.week }}
           # one explicit scope shared by every event; `ignore-error` keeps a cache
           # service hiccup or a full quota from failing the build or publish
           cache-from: type=gha,scope=build

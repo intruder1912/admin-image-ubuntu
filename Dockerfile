@@ -6,11 +6,14 @@ LABEL doblander.org:image-use=admin
 
 # Layers are ordered from least to most frequently changing so a change late in
 # the file (e.g. a kubectl bump) does not invalidate the heavy layers above it.
-# `apt-get upgrade` is cached with its layer; the scheduled CI build runs with
-# no-cache to pick up fresh package versions.
+# `apt-get upgrade` is cached with its layer. CI passes the current week as
+# APT_REFRESH, so that layer (and everything after it) is rebuilt at least weekly
+# to pick up fresh package versions.
 
 # install basic tools
-RUN apt-get update && apt-get upgrade -y \
+ARG APT_REFRESH=unset
+RUN echo "apt refresh key: ${APT_REFRESH}" \
+      && apt-get update && apt-get upgrade -y \
       && apt-get install -y \
          arp-scan \
          atop \
