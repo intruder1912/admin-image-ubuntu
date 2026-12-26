@@ -17,9 +17,10 @@ jobs:
         with:
           package-name: ${{ github.event.repository.name }}
           package-type: 'container'  # or 'npm', 'maven', etc.
-          # one published build is 11 package "versions" (image index, per-platform manifests,
-          # attestations, signatures), so keep the two newest builds (latest + the one before)
-          # and delete everything older in one run. Do not add num-old-versions-to-delete:
+          # one published build is about 9 package "versions" (image index, three per platform,
+          # signature), and a build that fails for one platform can leave 3 untagged ones behind.
+          # 22 keeps the two newest builds (latest + the one before) with some margin; everything
+          # older is deleted in one run. Do not add num-old-versions-to-delete:
           # the action rejects it in combination with min-versions-to-keep ("Invalid input combination")
           min-versions-to-keep: 22
           token: ${{ secrets.GITHUB_TOKEN }}

@@ -17,25 +17,43 @@ on:
   workflow_dispatch:
   
 
+# Runs for the same ref never overlap, so an older build of main cannot finish last and
+# move "latest" backwards. A new commit on a PR cancels the run of the previous one.
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
 env:
   # Use docker.io for Docker Hub if empty
   REGISTRY: ghcr.io
   # github.repository as <account>/<repo>
   IMAGE_NAME: ${{ github.repository }}
+  # local name of the image while it is being tested
+  TEST_IMAGE: localhost/adminubuntu:test
+  # only main and release tags publish; PRs and manual runs on other branches just test
+  PUBLISH: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
 
 
 jobs:
-  build:
-
-    runs-on: ubuntu-latest
-    outputs:
-      digest: ${{ steps.build-and-push.outputs.digest }}
+  # Builds, tests and scans each platform on a native runner. Nothing reaches the registry
+  # before the tests passed, and then only by digest, without a tag.
+  image:
+    name: Image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
-      # This is used to complete the identity challenge
-      # with sigstore/fulcio when running outside of PRs.
-      id-token: write
 
     steps:
       - name: Checkout repository
@@ -43,42 +61,18 @@ jobs:
         with:
           persist-credentials: false
 
-      # Install the cosign tool except on PR
-      # https://github.com/sigstore/cosign-installer
-      - name: Install cosign
-        if: github.event_name != 'pull_request'
-        #uses: sigstore/cosign-installer@59acb6260d9c0ba8f4a2f9d9b48431a222b68e20 #v3.5.0
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab #v4.1.4
-
-      # Set up BuildKit Docker container builder to be able to build
-      # multi-platform images and export cache
+      # Set up BuildKit Docker container builder to be able to export cache
       # https://github.com/docker/setup-buildx-action
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # Login against a Docker registry except on PR
-      # https://github.com/docker/login-action
-      - name: Log into registry ${{ env.REGISTRY }}
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Extract metadata (tags, labels) for Docker
+      # Extract metadata (labels) for Docker
       # https://github.com/docker/metadata-action
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=sha
-            latest
 
       # Changes once a week and is part of the cache key of the apt layer. Without it the
       # cached layer keeps outdated packages until the monthly no-cache build, and Trivy
@@ -87,123 +81,41 @@ jobs:
         id: week
         run: echo "week=$(date -u +%G-W%V)" >> "${GITHUB_OUTPUT}"
 
-      # Build and push Docker image with Buildx (don't push on PR)
       # https://github.com/docker/build-push-action
-      - name: Build and push Docker image
-        id: build-and-push
+      - name: Build the image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         env:
           # don't upload the build record as a ".dockerbuild" artifact on every run
           DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          # PRs hand the single amd64 build to the Trivy job as a tarball instead of
-          # building it a second time there
-          outputs: ${{ github.event_name == 'pull_request' && 'type=docker,dest=/tmp/image.tar' || '' }}
-          # PRs only validate the build on amd64 (arm64 runs under QEMU and is the
-          # slowest part); main, tags and the schedule build both platforms.
-          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
-          tags: |
-            ${{ steps.meta.outputs.tags }}
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-            ${{ github.event_name == 'pull_request' && format('{0}/{1}:scan', env.REGISTRY, env.IMAGE_NAME) || '' }}
+          load: true
+          # a locally loaded image cannot carry attestations, the published one gets them below
+          provenance: false
+          platforms: linux/${{ matrix.arch }}
+          tags: ${{ env.TEST_IMAGE }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             APT_REFRESH=${{ steps.week.outputs.week }}
-          # one explicit scope shared by every event; `ignore-error` keeps a cache
+          # one cache scope per platform, shared by every event; `ignore-error` keeps a cache
           # service hiccup or a full quota from failing the build or publish
-          cache-from: type=gha,scope=build
+          cache-from: type=gha,scope=build-${{ matrix.arch }}
           # the scheduled run exists to pick up fresh packages: bypass the cached
           # `apt-get upgrade` layer and re-pull base images
           no-cache: ${{ github.event_name == 'schedule' }}
           pull: ${{ github.event_name == 'schedule' }}
           # PRs read the cache but don't write it, to stay within the 10 GB repo quota
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=build,mode=max,ignore-error=true' || '' }}
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,scope=build-{0},mode=max,ignore-error=true', matrix.arch) || '' }}
 
-      # Runs the amd64 image: from the tarball on PRs, by pushed digest everywhere else.
-      # A failure here also keeps the image from being signed.
       - name: Smoke-test the image
         env:
           CONTAINER_ENGINE: docker
-          EVENT_NAME: ${{ github.event_name }}
-          DIGEST: ${{ steps.build-and-push.outputs.digest }}
-        run: |
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            docker load --input /tmp/image.tar
-            scripts/smoke-test "${REGISTRY}/${IMAGE_NAME}:scan"
-          else
-            scripts/smoke-test "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
-          fi
-
-      # Sign the resulting Docker image digest except on PRs.
-      # Keyless signing records the signature in the public Rekor transparency log,
-      # which makes the image name and digest public; the "verify the image"
-      # section of the README relies on it.
-      # https://github.com/sigstore/cosign
-      - name: Sign the published Docker image
-        if: ${{ github.event_name != 'pull_request' }}
-        env:
-          # https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions#using-an-intermediate-environment-variable
-          TAGS: ${{ steps.meta.outputs.tags }}
-          DIGEST: ${{ steps.build-and-push.outputs.digest }}
-        # This step uses the identity token to provision an ephemeral certificate
-        # against the sigstore community Fulcio instance.
-        run: echo "${TAGS}" | xargs -I {} cosign sign --yes "{}@${DIGEST}"
-
-      - name: Upload image for the Trivy scan
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: image
-          path: /tmp/image.tar
-          retention-days: 1
-          if-no-files-found: error
-
-  # Scans the image the build job produced instead of rebuilding it: the tarball on
-  # PRs, the pushed digest everywhere else. The job name is a required status check.
-  trivy-scan:
-    name: Trivy Scan
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - name: Download image
-        if: ${{ github.event_name == 'pull_request' }}
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: image
-          path: /tmp
-
-      - name: Load image
-        if: ${{ github.event_name == 'pull_request' }}
-        run: docker load --input /tmp/image.tar
-
-      - name: Log into registry ${{ env.REGISTRY }}
-        if: ${{ github.event_name != 'pull_request' }}
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Select image to scan
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          DIGEST: ${{ needs.build.outputs.digest }}
-        run: |
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
-            echo "IMAGE_REF=${REGISTRY}/${IMAGE_NAME}:scan" >> "${GITHUB_ENV}"
-          else
-            echo "IMAGE_REF=${REGISTRY}/${IMAGE_NAME}@${DIGEST}" >> "${GITHUB_ENV}"
-          fi
+        run: scripts/smoke-test "${TEST_IMAGE}"
 
       - name: Run Trivy vulnerability scan - Full report (but no CI fail)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # corresponds to v0.36.0
         with:
-          image-ref: ${{ env.IMAGE_REF }}
+          image-ref: ${{ env.TEST_IMAGE }}
           # produce a machine-readable report including HIGH and CRITICAL, do NOT set exit-code here
           format: 'json'
           vuln-type: 'os,library'
@@ -213,7 +125,7 @@ jobs:
       - name: Upload Trivy JSON report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: trivy-report
+          name: trivy-report-${{ matrix.arch }}
           path: trivy-report.json
           # the CVE list is only needed to look into a failing scan; artifacts of a public repo are downloadable by any signed-in user
           retention-days: 7
@@ -222,9 +134,150 @@ jobs:
       - name: Run Trivy vulnerability scan - Fail on CRITICAL vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # corresponds to v0.36.0
         with:
-          image-ref: ${{ env.IMAGE_REF }}
+          image-ref: ${{ env.TEST_IMAGE }}
           format: 'table'
           ignore-unfixed: true
           exit-code: '1'
           vuln-type: 'os,library'
           severity: 'CRITICAL'
+
+      # https://github.com/docker/login-action
+      - name: Log into registry ${{ env.REGISTRY }}
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Same inputs and same builder as above, so every layer comes from the builder's own
+      # cache. Do not add no-cache or pull here: that would build a new, untested image.
+      - name: Push the tested image by digest
+        id: push
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          DOCKER_BUILD_RECORD_UPLOAD: false
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            APT_REFRESH=${{ steps.week.outputs.week }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Check that the pushed image is the tested one
+        if: ${{ env.PUBLISH == 'true' }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          tested="$(docker image inspect "${TEST_IMAGE}" | jq -c '.[0].RootFS.Layers')"
+          pushed="$(docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}@${DIGEST}" --format '{{json .Image}}' | jq -c '.. | .diff_ids? // empty')"
+          echo "tested: ${tested}"
+          echo "pushed: ${pushed}"
+          if [ -z "${pushed}" ] || [ "${tested}" != "${pushed}" ]; then
+            echo "::error::the pushed image is not the tested one"
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/digests"
+          echo "${DIGEST}" > "${RUNNER_TEMP}/digests/${{ matrix.arch }}"
+
+      - name: Hand the digest to the publish job
+        if: ${{ env.PUBLISH == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/${{ matrix.arch }}
+          retention-days: 1
+          if-no-files-found: error
+
+  # Required status check that stands for all platforms. It must always run and fail
+  # explicitly: GitHub treats a skipped required check as passed.
+  build:
+    needs: image
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Check the result of all platforms
+        env:
+          RESULT: ${{ needs.image.result }}
+        run: |
+          echo "image jobs: ${RESULT}"
+          [ "${RESULT}" = "success" ]
+
+  # Combines the tested platform images, signs the result and only then moves the public tags
+  publish:
+    name: Publish
+    needs: image
+    if: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      # This is used to complete the identity challenge
+      # with sigstore/fulcio when signing the image.
+      id-token: write
+    steps:
+      # https://github.com/sigstore/cosign-installer
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab #v4.1.4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log into registry ${{ env.REGISTRY }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=main,enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+            type=raw,value=latest
+
+      - name: Download the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: digest-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      # The multi-platform image needs a tag to be created; the commit tag is not used by anyone yet
+      - name: Create the multi-platform image
+        id: index
+        run: |
+          image="${REGISTRY}/${IMAGE_NAME}"
+          commit_tag="${image}:sha-${GITHUB_SHA::7}"
+          docker buildx imagetools create -t "${commit_tag}" \
+            "${image}@$(cat "${RUNNER_TEMP}/digests/amd64")" \
+            "${image}@$(cat "${RUNNER_TEMP}/digests/arm64")"
+          digest="$(docker buildx imagetools inspect "${commit_tag}" --format '{{json .Manifest}}' | jq -er .digest)"
+          echo "digest=${digest}" >> "${GITHUB_OUTPUT}"
+
+      # Keyless signing records the signature in the public Rekor transparency log,
+      # which makes the image name and digest public; the "verify the image"
+      # section of the README relies on it. The signature belongs to the digest, so
+      # it is valid for every tag that points to it.
+      # https://github.com/sigstore/cosign
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: cosign sign --yes "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+
+      - name: Tag the signed image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          DIGEST: ${{ steps.index.outputs.digest }}
+        run: |
+          args=()
+          while read -r tag; do args+=(-t "${tag}"); done <<< "${TAGS}"
+          docker buildx imagetools create "${args[@]}" "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:latest"
