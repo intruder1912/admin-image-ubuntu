@@ -71,13 +71,23 @@ Successfully tagged localhost/adminubuntu:latest
 podman image ls localhost/adminubuntu:latest
 ```
 
-#### Smoke-test the entrypoint
+#### Smoke-test the image
 
 ```sh
-podman run --rm localhost/adminubuntu:latest -c "kubectl version --client && terraform version && aws --version"
+scripts/smoke-test localhost/adminubuntu:latest
 ```
 
-All three commands must exit successfully. If any fail, fix the issue and re-run the full build before continuing.
+CI runs the same script. It must end with `OK: all smoke tests passed`. If it fails, fix the issue and re-run the full build before continuing.
+
+#### Lint
+
+CI also lints the scripts, workflows and `Dockerfile` (ignored rules are explained in `.hadolint.yaml`):
+
+```sh
+shellcheck scripts/*
+actionlint
+podman run --rm -v "$PWD:/repo:ro" -w /repo ghcr.io/hadolint/hadolint:v2.15.1-debian hadolint Dockerfile
+```
 
 #### Optional: ICMP sanity check (macOS developers)
 

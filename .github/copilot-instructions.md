@@ -47,8 +47,11 @@ podman build --platform="linux/arm64" -t localhost/adminubuntu:latest .
 # Confirm
 podman image ls localhost/adminubuntu:latest
 
-# Smoke test (all three must succeed)
-podman run --rm localhost/adminubuntu:latest -c "kubectl version --client && terraform version && aws --version"
+# Smoke test
+scripts/smoke-test localhost/adminubuntu:latest
+
+# Lint (see AGENTS.md for the Dockerfile linter)
+shellcheck scripts/* && actionlint
 ```
 
 Do not proceed if any check fails. Re-run the full build.

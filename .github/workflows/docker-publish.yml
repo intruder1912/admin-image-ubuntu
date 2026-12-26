@@ -121,6 +121,21 @@ jobs:
           # PRs read the cache but don't write it, to stay within the 10 GB repo quota
           cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,scope=build,mode=max,ignore-error=true' || '' }}
 
+      # Runs the amd64 image: from the tarball on PRs, by pushed digest everywhere else.
+      # A failure here also keeps the image from being signed.
+      - name: Smoke-test the image
+        env:
+          CONTAINER_ENGINE: docker
+          EVENT_NAME: ${{ github.event_name }}
+          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+        run: |
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            docker load --input /tmp/image.tar
+            scripts/smoke-test "${REGISTRY}/${IMAGE_NAME}:scan"
+          else
+            scripts/smoke-test "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
+          fi
+
       # Sign the resulting Docker image digest except on PRs.
       # Keyless signing records the signature in the public Rekor transparency log,
       # which makes the image name and digest public; the "verify the image"

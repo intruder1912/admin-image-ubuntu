@@ -90,7 +90,7 @@ COPY keys/awscli-public-key.asc /tmp/awscli-public-key.asc
 RUN AWS_ARCH=$([ "$TARGETARCH" = "amd64" ] && echo "x86_64" || echo "aarch64") \
       && curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" -o awscliv2.zip \
       && curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip.sig" -o awscliv2.sig \
-      && export GNUPGHOME="$(mktemp -d)" \
+      && GNUPGHOME="$(mktemp -d)" && export GNUPGHOME \
       && gpg --batch --import /tmp/awscli-public-key.asc \
       && ACTUAL_FPR="$(gpg --batch --with-colons --fingerprint | awk -F: '/^fpr:/{print $10; exit}')" \
       && { [ "$ACTUAL_FPR" = "$AWSCLI_KEY_FPR" ] || { echo "unexpected AWS CLI key: ${ACTUAL_FPR}"; exit 1; }; } \

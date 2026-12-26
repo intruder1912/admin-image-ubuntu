@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# smoke-test: check that the main tools in a built image actually start.
+# Used by CI and for local verification.
+#
+# Usage: scripts/smoke-test <image>
+# Set CONTAINER_ENGINE to force an engine (default: podman if installed, else docker).
+set -euo pipefail
+
+IMAGE="${1:?usage: scripts/smoke-test <image>}"
+if [ -z "${CONTAINER_ENGINE:-}" ]; then
+  if command -v podman >/dev/null; then CONTAINER_ENGINE=podman; else CONTAINER_ENGINE=docker; fi
+fi
+
+# the image's entrypoint is zsh, so the arguments below are passed to it;
+# `set -e` makes the first failing tool fail the whole run
+"$CONTAINER_ENGINE" run --rm "$IMAGE" -c '
+  set -ex
+  kubectl version --client
+  terraform version
+  aws --version
+  node --version
+  cdk --version
+'
+
+echo "OK: all smoke tests passed for ${IMAGE}"
