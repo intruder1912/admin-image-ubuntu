@@ -1,0 +1,7 @@
+# rules that do not fit this image; everything else fails the lint job
+ignored:
+  - DL3008 # apt versions are left unpinned on purpose: the monthly rebuild picks up fresh packages
+  - DL3015 # recommended packages are wanted in an interactive admin image
+  - DL3048 # the existing label key is kept so that anything filtering on it keeps working
+  - DL3064 # false positive: the ARGs hold public key fingerprints and user settings, not secrets
+  - DL4006 # results of piped commands are validated explicitly (fingerprints, version patterns)
